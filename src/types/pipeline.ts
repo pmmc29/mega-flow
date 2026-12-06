@@ -10,7 +10,70 @@ export interface TranscriptionResult {
   source?: "whisper" | "estimated";
 }
 
-export type CameraMotion = "zoom_in" | "zoom_out" | "pan_left" | "pan_right";
+export type CameraMotion =
+  | "zoom_in"
+  | "zoom_out"
+  | "pan_left"
+  | "pan_right"
+  | "dolly_tilt"
+  | "handheld_drift"
+  | "crash_zoom";
+
+export type OverlayTheme =
+  | "editorial_ink"
+  | "cinematic_clean"
+  | "neon_hud"
+  | "bold_pop";
+
+export type MotionFeel = "smooth" | "handheld" | "stopmotion";
+
+export type SceneOverlayType =
+  | "stat_callout"
+  | "label_tag"
+  | "emphasis_underline"
+  | "emphasis_frame";
+
+export type OverlayPosition =
+  | "top_left"
+  | "top_right"
+  | "center_top"
+  | "mid_left"
+  | "mid_right";
+
+export type SceneInsertStyle =
+  | "framed_card"
+  | "split_screen"
+  | "split_vertical"
+  | "glass_panel"
+  | "paper_cutout"
+  | "polaroid";
+
+export type SceneInsertPosition = "top_left" | "top_right" | "center";
+
+export type FocusPoint = "center" | "top" | "bottom" | "left" | "right";
+export type MultiFrameLayout = "sequence" | "cascade";
+export type AmbientFxType = "none" | "dust_motes" | "light_leak" | "tech_grid";
+
+export interface SceneOverlay {
+  type: SceneOverlayType;
+  text?: string;
+  position?: OverlayPosition;
+  at_ratio?: number;
+}
+
+export interface SceneInsert {
+  image_prompt: string;
+  style?: SceneInsertStyle;
+  position?: SceneInsertPosition;
+  enter_ratio?: number;
+}
+
+export interface SceneSubFrame {
+  image_prompt: string;
+  use_character?: boolean;
+  camera_motion?: CameraMotion;
+  transition?: RemotionTransition;
+}
 
 export interface Scene {
   id: number;
@@ -19,6 +82,11 @@ export interface Scene {
   use_character: boolean;
   image_prompt: string;
   camera_motion: CameraMotion;
+  focus_point?: FocusPoint;
+  extra_frames?: SceneSubFrame[];
+  extra_frames_layout?: MultiFrameLayout;
+  overlays?: SceneOverlay[];
+  insert?: SceneInsert;
 }
 
 export interface Storyboard {
@@ -65,7 +133,10 @@ export type RemotionTransition =
   | "flash_white"
   | "blur_dissolve"
   | "wipe_left"
-  | "glitch";
+  | "glitch"
+  | "whip_pan"
+  | "zoom_through"
+  | "push_left";
 
 export type CaptionStyle = "bold_outline" | "pill_dark" | "glow" | "kinetic_box";
 export type CaptionFont = "sans_bold" | "impact" | "geometric" | "editorial_serif";
@@ -101,6 +172,11 @@ export interface RemotionVisualConfig {
   scene_transitions?: RemotionTransition[];
   impact_scenes?: number[];
   camera_intensity?: number;
+  overlay_theme?: OverlayTheme;
+  motion_feel?: MotionFeel;
+  keyword_camera_pulse?: boolean;
+  ambient_fx?: AmbientFxType;
+  sfx_volume?: number;
   music_volume?: number;
   music_ducking?: number;
 }

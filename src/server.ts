@@ -180,9 +180,11 @@ app.get("/api/status", async (_req, res) => {
   ]);
 
   let scenes: string[] = [];
+  let sceneAssets: string[] = [];
   if (fs.existsSync(projectPaths.scenesDir)) {
     const entries = await fsp.readdir(projectPaths.scenesDir);
-    scenes = entries.filter((f) => f.endsWith(".png")).sort();
+    scenes = entries.filter((f) => /^scene_\d+\.png$/i.test(f)).sort();
+    sceneAssets = entries.filter((f) => f.endsWith(".png") && !/_fg\.png$/i.test(f)).sort();
   }
 
   res.json({
@@ -214,6 +216,7 @@ app.get("/api/status", async (_req, res) => {
       storyboard,
       scriptStructure,
       scenes,
+      sceneAssets,
       finalVideo,
     },
     job: jobState,
@@ -1165,7 +1168,15 @@ app.patch("/api/scenes/:sceneId", async (req, res) => {
     }
     if (
       typeof req.body?.camera_motion === "string" &&
-      ["zoom_in", "zoom_out", "pan_left", "pan_right"].includes(req.body.camera_motion)
+      [
+        "zoom_in",
+        "zoom_out",
+        "pan_left",
+        "pan_right",
+        "dolly_tilt",
+        "handheld_drift",
+        "crash_zoom",
+      ].includes(req.body.camera_motion)
     ) {
       scene.camera_motion = req.body.camera_motion;
     }
@@ -1268,7 +1279,11 @@ app.post("/api/scenes/:sceneId/upload", upload.single("file"), async (req, res) 
 
   try {
     const { meta, paths } = await getActiveProject();
-    const filename = `scene_${String(sceneId).padStart(3, "0")}.png`;
+    const rawVariant = typeof req.query?.variant === "string" ? req.query.variant.trim() : "";
+    const variantSuffix = /^(?:f\d+|insert)$/i.test(rawVariant)
+      ? `_${rawVariant.toLowerCase()}`
+      : "";
+    const filename = `scene_${String(sceneId).padStart(3, "0")}${variantSuffix}.png`;
     const destPath = path.join(paths.scenesDir, filename);
     await saveImageAsPng(req.file.buffer, destPath);
     await touchProject(meta.slug);
@@ -1350,7 +1365,11 @@ app.delete("/api/scenes/:sceneId", async (req, res) => {
 
   try {
     const { meta, paths } = await getActiveProject();
-    const filename = `scene_${String(sceneId).padStart(3, "0")}.png`;
+    const rawVariant = typeof req.query?.variant === "string" ? req.query.variant.trim() : "";
+    const variantSuffix = /^(?:f\d+|insert)$/i.test(rawVariant)
+      ? `_${rawVariant.toLowerCase()}`
+      : "";
+    const filename = `scene_${String(sceneId).padStart(3, "0")}${variantSuffix}.png`;
     const destPath = path.join(paths.scenesDir, filename);
     if (fs.existsSync(destPath)) {
       await fsp.unlink(destPath);

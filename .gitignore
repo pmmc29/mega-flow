@@ -7,3 +7,9 @@ workspace/*.json
 output/*.mp4
 .mega-flow-profile/
 ACE-Step-1.5/
+
+.DS_Store
+assets/sfx/
+config/global_formats.json
+input/script.txt
+workspace/script_elevenlabs.txt

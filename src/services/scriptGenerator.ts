@@ -1,7 +1,17 @@
 import { STYLE_ANCHOR } from "../config/styleConfig.js";
 import type {
   CameraMotion,
+  FocusPoint,
+  MultiFrameLayout,
+  OverlayPosition,
+  RemotionTransition,
   Scene,
+  SceneInsert,
+  SceneInsertPosition,
+  SceneInsertStyle,
+  SceneOverlay,
+  SceneOverlayType,
+  SceneSubFrame,
   ScriptGenerationOptions,
   Storyboard,
 } from "../types/pipeline.js";
@@ -50,6 +60,9 @@ export function buildRetentionScriptPrompt(
     options.hasCharacter === false
       ? "No hay personaje anfitrión (usa use_character: false en todas las escenas)"
       : "Sí, hay personaje de referencia cargado (usa use_character: true en las escenas donde aparezca el anfitrión)";
+  const toneLine = options.tone?.trim()
+    ? `- Tono deseado: ${options.tone.trim()}`
+    : "";
   const customLine = options.customInstructions?.trim()
     ? `- Notas / Estilo deseado: ${options.customInstructions.trim()}`
     : "";
@@ -64,6 +77,7 @@ export function buildRetentionScriptPrompt(
     musicDurationSeconds,
     characterStatus,
     tone: options.tone || "deducido del tema",
+    toneLine,
     styleAnchor,
     customInstructions: customLine,
   };
@@ -180,7 +194,72 @@ export interface UnifiedScriptBundle {
   storyboard?: string;
 }
 
-const VALID_MOTIONS = new Set<CameraMotion>(["zoom_in", "zoom_out", "pan_left", "pan_right"]);
+const VALID_MOTIONS = new Set<CameraMotion>([
+  "zoom_in",
+  "zoom_out",
+  "pan_left",
+  "pan_right",
+  "dolly_tilt",
+  "handheld_drift",
+  "crash_zoom",
+]);
+
+const VALID_OVERLAY_TYPES = new Set<SceneOverlayType>([
+  "stat_callout",
+  "label_tag",
+  "emphasis_underline",
+  "emphasis_frame",
+]);
+
+const VALID_OVERLAY_POSITIONS = new Set<OverlayPosition>([
+  "top_left",
+  "top_right",
+  "center_top",
+  "mid_left",
+  "mid_right",
+]);
+
+const VALID_INSERT_STYLES = new Set<SceneInsertStyle>([
+  "framed_card",
+  "split_screen",
+  "split_vertical",
+  "glass_panel",
+  "paper_cutout",
+  "polaroid",
+]);
+
+const VALID_INSERT_POSITIONS = new Set<SceneInsertPosition>([
+  "top_left",
+  "top_right",
+  "center",
+]);
+
+const VALID_FOCUS_POINTS = new Set<FocusPoint>([
+  "center",
+  "top",
+  "bottom",
+  "left",
+  "right",
+]);
+
+const VALID_MULTI_FRAME_LAYOUTS = new Set<MultiFrameLayout>([
+  "sequence",
+  "cascade",
+]);
+
+const VALID_TRANSITIONS = new Set<RemotionTransition>([
+  "cut",
+  "fade",
+  "slide_up",
+  "zoom_punch",
+  "flash_white",
+  "blur_dissolve",
+  "wipe_left",
+  "glitch",
+  "whip_pan",
+  "zoom_through",
+  "push_left",
+]);
 
 function validateAndFormatStoryboard(raw: unknown): string {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -217,7 +296,7 @@ function validateAndFormatStoryboard(raw: unknown): string {
       ? (motionRaw as CameraMotion)
       : "zoom_in";
 
-    return {
+    const scene: Scene = {
       id: idx + 1,
       start: Number(start.toFixed(3)),
       end: Number(end.toFixed(3)),
@@ -225,6 +304,103 @@ function validateAndFormatStoryboard(raw: unknown): string {
       image_prompt: imagePrompt,
       camera_motion,
     };
+
+    if (
+      typeof s.focus_point === "string" &&
+      VALID_FOCUS_POINTS.has(s.focus_point.trim() as FocusPoint)
+    ) {
+      scene.focus_point = s.focus_point.trim() as FocusPoint;
+    }
+
+    if (
+      typeof s.extra_frames_layout === "string" &&
+      VALID_MULTI_FRAME_LAYOUTS.has(s.extra_frames_layout.trim() as MultiFrameLayout)
+    ) {
+      scene.extra_frames_layout = s.extra_frames_layout.trim() as MultiFrameLayout;
+    }
+
+    if (Array.isArray(s.extra_frames)) {
+      const cleanFrames: SceneSubFrame[] = [];
+      for (const rawFrame of s.extra_frames) {
+        if (!rawFrame || typeof rawFrame !== "object") continue;
+        const rf = rawFrame as Record<string, unknown>;
+        const rfPrompt = typeof rf.image_prompt === "string" ? rf.image_prompt.trim() : "";
+        if (!rfPrompt) continue;
+        const frameEntry: SceneSubFrame = { image_prompt: rfPrompt };
+        if (typeof rf.use_character === "boolean") {
+          frameEntry.use_character = rf.use_character;
+        }
+        if (
+          typeof rf.camera_motion === "string" &&
+          VALID_MOTIONS.has(rf.camera_motion.trim() as CameraMotion)
+        ) {
+          frameEntry.camera_motion = rf.camera_motion.trim() as CameraMotion;
+        }
+        if (
+          typeof rf.transition === "string" &&
+          VALID_TRANSITIONS.has(rf.transition.trim() as RemotionTransition)
+        ) {
+          frameEntry.transition = rf.transition.trim() as RemotionTransition;
+        }
+        cleanFrames.push(frameEntry);
+      }
+      if (cleanFrames.length > 0) {
+        scene.extra_frames = cleanFrames;
+      }
+    }
+
+    if (Array.isArray(s.overlays)) {
+      const cleanOverlays: SceneOverlay[] = [];
+      for (const rawOv of s.overlays) {
+        if (!rawOv || typeof rawOv !== "object") continue;
+        const ov = rawOv as Record<string, unknown>;
+        const ovType = typeof ov.type === "string" ? ov.type.trim() : "";
+        if (!VALID_OVERLAY_TYPES.has(ovType as SceneOverlayType)) continue;
+        const entry: SceneOverlay = { type: ovType as SceneOverlayType };
+        if (typeof ov.text === "string" && ov.text.trim()) {
+          entry.text = ov.text.trim();
+        }
+        if (
+          typeof ov.position === "string" &&
+          VALID_OVERLAY_POSITIONS.has(ov.position.trim() as OverlayPosition)
+        ) {
+          entry.position = ov.position.trim() as OverlayPosition;
+        }
+        if (typeof ov.at_ratio === "number" && Number.isFinite(ov.at_ratio)) {
+          entry.at_ratio = Math.max(0, Math.min(0.85, Number(ov.at_ratio.toFixed(2))));
+        }
+        cleanOverlays.push(entry);
+      }
+      if (cleanOverlays.length > 0) {
+        scene.overlays = cleanOverlays;
+      }
+    }
+
+    if (s.insert && typeof s.insert === "object" && !Array.isArray(s.insert)) {
+      const ins = s.insert as Record<string, unknown>;
+      const insPrompt = typeof ins.image_prompt === "string" ? ins.image_prompt.trim() : "";
+      if (insPrompt) {
+        const cleanInsert: SceneInsert = { image_prompt: insPrompt };
+        if (
+          typeof ins.style === "string" &&
+          VALID_INSERT_STYLES.has(ins.style.trim() as SceneInsertStyle)
+        ) {
+          cleanInsert.style = ins.style.trim() as SceneInsertStyle;
+        }
+        if (
+          typeof ins.position === "string" &&
+          VALID_INSERT_POSITIONS.has(ins.position.trim() as SceneInsertPosition)
+        ) {
+          cleanInsert.position = ins.position.trim() as SceneInsertPosition;
+        }
+        if (typeof ins.enter_ratio === "number" && Number.isFinite(ins.enter_ratio)) {
+          cleanInsert.enter_ratio = Math.max(0, Math.min(0.75, Number(ins.enter_ratio.toFixed(2))));
+        }
+        scene.insert = cleanInsert;
+      }
+    }
+
+    return scene;
   });
 
   // Asegurar continuidad entre escenas sin huecos

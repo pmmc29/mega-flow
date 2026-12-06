@@ -72,14 +72,14 @@ export async function openFlowLoginSession(): Promise<{ url: string; alreadyOpen
 }
 
 function buildFullFlowPrompt(
-  scene: Scene,
+  task: { use_character: boolean; image_prompt: string },
   flowVisual?: { styleAnchor?: string; characterPrefix?: string },
 ): string {
   const parts: string[] = [];
-  if (scene.use_character) {
+  if (task.use_character) {
     parts.push((flowVisual?.characterPrefix ?? CHARACTER_CONSISTENCY_PREFIX).trim());
   }
-  parts.push(scene.image_prompt.trim());
+  parts.push(task.image_prompt.trim());
   parts.push((flowVisual?.styleAnchor ?? STYLE_ANCHOR).trim());
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
@@ -747,19 +747,44 @@ async function tagNewlyCreatedFeedCard(
 
 async function collectLargeImageSrcs(page: Page): Promise<CandidateImage[]> {
   return page.evaluate(() => {
+    const textbox =
+      document.querySelector('[role="textbox"][contenteditable="true"]') ||
+      document.querySelector("textarea");
+    let composerRoot: Element | null = textbox;
+    while (composerRoot && composerRoot.parentElement && composerRoot.parentElement !== document.body) {
+      if (
+        composerRoot.querySelector(
+          'button[aria-label*="Iniciar generación" i], button[aria-label*="Start generation" i]',
+        )
+      ) {
+        break;
+      }
+      composerRoot = composerRoot.parentElement;
+    }
+
     const imgs = Array.from(document.querySelectorAll("img"));
     return imgs
       .filter((img) => {
-        if (img.closest('[role="textbox"], [class*="ingredient" i], [class*="prompt" i], .cdk-overlay-container')) {
+        if (composerRoot && composerRoot.contains(img)) {
           return false;
         }
-        const w = img.naturalWidth || img.width || 0;
-        const h = img.naturalHeight || img.height || 0;
-        return w >= 350 && h >= 350 && Boolean(img.src);
+        if (img.closest('[role="textbox"], [class*="ingredient" i], .cdk-overlay-container')) {
+          return false;
+        }
+        if (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0 || !img.src) {
+          return false;
+        }
+        const rect = img.getBoundingClientRect();
+        if (rect.width < 60 || rect.height < 60) {
+          return false;
+        }
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        return Math.max(w, h) >= 320 && Math.min(w, h) >= 160;
       })
       .map((img) => {
-        const w = img.naturalWidth || img.width || 0;
-        const h = img.naturalHeight || img.height || 0;
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
         const taggedEl = img.closest("[data-mega-scene-id]");
         const taggedRaw = Number(taggedEl?.getAttribute("data-mega-scene-id") || 0);
         const taggedSceneId = Number.isInteger(taggedRaw) && taggedRaw > 0 ? taggedRaw : null;
@@ -774,7 +799,7 @@ async function collectLargeImageSrcs(page: Page): Promise<CandidateImage[]> {
           const largeImgsInside = Array.from(node.querySelectorAll("img")).filter((i) => {
             const iw = i.naturalWidth || i.width || 0;
             const ih = i.naturalHeight || i.height || 0;
-            return iw >= 200 && ih >= 200;
+            return iw >= 160 && ih >= 160;
           }).length;
           const rect = node.getBoundingClientRect();
           if (largeImgsInside > 1 || rect.height > window.innerHeight * 0.85) {
@@ -802,32 +827,58 @@ function sha256(buf: Buffer): string {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-async function downloadCandidateBuffer(page: Page, src: string): Promise<Buffer> {
+async function fetchImageViaPage(page: Page, src: string): Promise<Buffer> {
+  const base64 = await page.evaluate(async (targetUrl) => {
+    const res = await fetch(targetUrl, { credentials: "include" });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("No se pudo leer el blob de imagen"));
+      reader.readAsDataURL(blob);
+    });
+  }, src);
+  const dataPart = base64.split(",")[1] || "";
+  if (!dataPart) {
+    throw new Error("Respuesta vacía al descargar imagen en página.");
+  }
+  return Buffer.from(dataPart, "base64");
+}
+
+async function downloadCandidateBuffer(
+  page: Page,
+  src: string,
+  capturedImageBuffers?: Map<string, Buffer>,
+): Promise<Buffer> {
+  const cached = capturedImageBuffers?.get(src);
+  if (cached) {
+    return cached;
+  }
+
   if (src.startsWith("data:image/")) {
     const base64 = src.split(",")[1] || "";
     return Buffer.from(base64, "base64");
   }
 
   if (src.startsWith("blob:")) {
-    const base64 = await page.evaluate(async (blobUrl) => {
-      const res = await fetch(blobUrl);
-      const blob = await res.blob();
-      return await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("No se pudo leer el blob de imagen"));
-        reader.readAsDataURL(blob);
-      });
-    }, src);
-    const dataPart = base64.split(",")[1] || "";
-    return Buffer.from(dataPart, "base64");
+    return fetchImageViaPage(page, src);
   }
 
-  const response = await page.context().request.get(src);
-  if (!response.ok()) {
-    throw new Error(`No se pudo descargar la imagen generada (${response.status()}).`);
+  try {
+    const response = await page.context().request.get(src, {
+      headers: { Referer: page.url() },
+    });
+    if (response.ok()) {
+      return response.body();
+    }
+  } catch {
+    // Fallback to in-page fetch with browser credentials
   }
-  return response.body();
+
+  return fetchImageViaPage(page, src);
 }
 
 function normalizeForMatch(text: string): string {
@@ -848,8 +899,17 @@ const MATCH_STOP_WORDS = new Set([
   "para", "como", "esta", "este", "con", "una", "unos", "unas", "sobre", "entre",
 ]);
 
+interface FlowTask {
+  sceneId: number;
+  tagId: number;
+  kind: "main" | "frame" | "insert";
+  filename: string;
+  image_prompt: string;
+  use_character: boolean;
+}
+
 interface InFlightScene {
-  scene: Scene;
+  task: FlowTask;
   startedAt: number;
   attempts: number;
   keywords: string[];
@@ -857,68 +917,94 @@ interface InFlightScene {
   midSnippet: string;
 }
 
+function scoreNormalizedTextAgainstInFlight(
+  normText: string,
+  inFlight: InFlightScene[],
+): { bestItem: InFlightScene; bestScore: number; secondBestScore: number } | null {
+  if (!normText || inFlight.length === 0) return null;
+
+  let bestItem: InFlightScene | null = null;
+  let bestScore = 0;
+  let secondBestScore = 0;
+
+  for (const item of inFlight) {
+    let score = 0;
+    if (item.snippet.length >= 14 && normText.includes(item.snippet)) {
+      score += 12;
+    }
+    if (item.midSnippet.length >= 14 && normText.includes(item.midSnippet)) {
+      score += 10;
+    }
+
+    const otherKeywords = new Set<string>();
+    for (const other of inFlight) {
+      if (other !== item) {
+        for (const k of other.keywords) otherKeywords.add(k);
+      }
+    }
+
+    for (const kw of item.keywords) {
+      if (normText.includes(kw)) {
+        score += otherKeywords.has(kw) ? 1 : 3;
+      }
+    }
+
+    if (score > bestScore) {
+      secondBestScore = bestScore;
+      bestScore = score;
+      bestItem = item;
+    } else if (score > secondBestScore) {
+      secondBestScore = score;
+    }
+  }
+
+  if (!bestItem) return null;
+  return { bestItem, bestScore, secondBestScore };
+}
+
 function matchCandidateToInFlight(
   candidate: CandidateImage,
   inFlight: InFlightScene[],
   requireVertical: boolean,
+  apiSceneId: number | null,
+  candidateFirstSeenAt: number,
 ): { item: InFlightScene; via: string; score: number } | null {
   if (inFlight.length === 0) return null;
   if (requireVertical && !candidate.isVertical) {
     const oldestAge = Date.now() - inFlight[0].startedAt;
-    if (oldestAge < 25_000) return null;
+    if (oldestAge < 10_000) return null;
+  }
+
+  // 0. Coincidencia exacta por respuesta de red de Google Flow
+  if (apiSceneId !== null) {
+    const apiMatch = inFlight.find((item) => item.task.tagId === apiSceneId);
+    if (apiMatch) return { item: apiMatch, via: "api", score: 200 };
   }
 
   // 1. Coincidencia exacta por tarjeta etiquetada en el DOM al pulsar Generar
   if (candidate.taggedSceneId !== null) {
-    const taggedMatch = inFlight.find((item) => item.scene.id === candidate.taggedSceneId);
+    const taggedMatch = inFlight.find((item) => item.task.tagId === candidate.taggedSceneId);
     if (taggedMatch) return { item: taggedMatch, via: "tagged", score: 100 };
   }
 
   // 2. Coincidencia por texto del prompt en el árbol DOM de la tarjeta
   const normCard = normalizeForMatch(candidate.cardText);
-  if (normCard.length > 0) {
-    let bestItem: InFlightScene | null = null;
-    let bestScore = 0;
-
-    for (const item of inFlight) {
-      let score = 0;
-      if (item.snippet.length >= 14 && normCard.includes(item.snippet)) {
-        score += 12;
-      }
-      if (item.midSnippet.length >= 14 && normCard.includes(item.midSnippet)) {
-        score += 10;
-      }
-
-      const otherKeywords = new Set<string>();
-      for (const other of inFlight) {
-        if (other !== item) {
-          for (const k of other.keywords) otherKeywords.add(k);
-        }
-      }
-
-      for (const kw of item.keywords) {
-        if (normCard.includes(kw)) {
-          score += otherKeywords.has(kw) ? 1 : 3;
-        }
-      }
-      if (score > bestScore) {
-        bestScore = score;
-        bestItem = item;
-      }
-    }
-
-    if (bestItem && bestScore >= 4) {
-      return { item: bestItem, via: "text", score: bestScore };
-    }
+  const textMatch = scoreNormalizedTextAgainstInFlight(normCard, inFlight);
+  if (
+    textMatch &&
+    (textMatch.bestScore >= 4 ||
+      (textMatch.bestScore >= 3 && textMatch.bestScore - textMatch.secondBestScore >= 2))
+  ) {
+    return { item: textMatch.bestItem, via: "text", score: textMatch.bestScore };
   }
 
-  // 3. Si solo hay 1 en vuelo, es esa; si hay varias sin etiqueta, esperar antes de adivinar
+  // 3. Si solo hay 1 en vuelo, es esa; si hay varias sin etiqueta, fallback FIFO rápido
   if (inFlight.length === 1) {
     return { item: inFlight[0], via: "single", score: 1 };
   }
-  const oldestAge = Date.now() - inFlight[0].startedAt;
-  if (oldestAge > 95_000) {
-    return { item: inFlight[0], via: "timeout", score: 0 };
+  const now = Date.now();
+  if (now - candidateFirstSeenAt >= 8_000 || now - inFlight[0].startedAt >= 35_000) {
+    return { item: inFlight[0], via: "fifo", score: 0 };
   }
   return null;
 }
@@ -956,20 +1042,55 @@ export async function generateFlowBatchScenes(
   await fsp.mkdir(options.scenesDir, { recursive: true });
 
   const requestedIds = options.sceneIds?.length ? new Set(options.sceneIds) : null;
-  const targetScenes = storyboard.scenes.filter((s) => {
-    if (requestedIds) {
-      return requestedIds.has(s.id);
+  const allTasks: FlowTask[] = [];
+  for (const s of storyboard.scenes) {
+    if (requestedIds && !requestedIds.has(s.id)) continue;
+    const padded = String(s.id).padStart(3, "0");
+    allTasks.push({
+      sceneId: s.id,
+      tagId: s.id,
+      kind: "main",
+      filename: `scene_${padded}.png`,
+      image_prompt: s.image_prompt,
+      use_character: s.use_character,
+    });
+    if (Array.isArray(s.extra_frames)) {
+      s.extra_frames.forEach((f, idx) => {
+        if (f?.image_prompt?.trim()) {
+          allTasks.push({
+            sceneId: s.id,
+            tagId: s.id * 1000 + 10 + idx,
+            kind: "frame",
+            filename: `scene_${padded}_f${idx + 2}.png`,
+            image_prompt: f.image_prompt.trim(),
+            use_character: Boolean(f.use_character),
+          });
+        }
+      });
     }
-    const filename = `scene_${String(s.id).padStart(3, "0")}.png`;
-    return !fs.existsSync(path.join(options.scenesDir, filename));
+    if (s.insert?.image_prompt?.trim()) {
+      allTasks.push({
+        sceneId: s.id,
+        tagId: s.id * 1000 + 1,
+        kind: "insert",
+        filename: `scene_${padded}_insert.png`,
+        image_prompt: s.insert.image_prompt.trim(),
+        use_character: false,
+      });
+    }
+  }
+
+  const targetTasks = allTasks.filter((t) => {
+    if (requestedIds) return true;
+    return !fs.existsSync(path.join(options.scenesDir, t.filename));
   });
 
-  if (targetScenes.length === 0) {
-    console.log("[Flow] Todas las escenas ya están generadas.");
+  if (targetTasks.length === 0) {
+    console.log("[Flow] Todas las escenas e inserts ya están generados.");
     return {
-      total: storyboard.scenes.length,
+      total: allTasks.length,
       generated: 0,
-      skipped: storyboard.scenes.length,
+      skipped: allTasks.length,
       failed: [],
     };
   }
@@ -984,7 +1105,7 @@ export async function generateFlowBatchScenes(
     Math.min(10, Number(options.concurrency || process.env.FLOW_CONCURRENCY || 5)),
   );
   console.log(
-    `[Flow] Modo 1 pestaña / 1 proyecto: generando ${targetScenes.length} escena(s) (máx. ${maxInFlight} en vuelo)...`,
+    `[Flow] Modo 1 pestaña / 1 proyecto: generando ${targetTasks.length} imagen(es) (máx. ${maxInFlight} en vuelo)...`,
   );
 
   const context = await launchFlowContext();
@@ -993,7 +1114,7 @@ export async function generateFlowBatchScenes(
   let generated = 0;
   let processed = 0;
   const failed: Array<{ sceneId: number; error: string }> = [];
-  const totalTargets = targetScenes.length;
+  const totalTargets = targetTasks.length;
   options.onProgress?.({ completed: 0, total: totalTargets, lastSceneId: 0 });
 
   try {
@@ -1003,7 +1124,7 @@ export async function generateFlowBatchScenes(
       `[Flow] Proyecto listo (9:16 + x1: ${verticalSelected ? "OK" : "manual/fallback"}).`,
     );
 
-    const hasAnyCharacter = targetScenes.some((s) => s.use_character);
+    const hasAnyCharacter = targetTasks.some((t) => t.use_character);
     let characterRefHash: string | null = null;
     if (hasAnyCharacter && fs.existsSync(options.characterRefPath)) {
       characterRefHash = sha256(await fsp.readFile(options.characterRefPath));
@@ -1016,7 +1137,7 @@ export async function generateFlowBatchScenes(
           if (imgs.length > 0) break;
           await page.waitForTimeout(700);
         }
-        if (!targetScenes[0]?.use_character) {
+        if (!targetTasks[0]?.use_character) {
           await clearAttachedIngredients(page);
         }
       }
@@ -1026,24 +1147,99 @@ export async function generateFlowBatchScenes(
       (await collectLargeImageSrcs(page)).map((c) => c.src),
     );
 
-    const pending: Array<{ scene: Scene; attempts: number }> = targetScenes.map((scene) => ({
-      scene,
+    const pending: Array<{ task: FlowTask; attempts: number }> = targetTasks.map((task) => ({
+      task,
       attempts: 0,
     }));
     const inFlight: InFlightScene[] = [];
+    const capturedImageBuffers = new Map<string, Buffer>();
+    const apiUrlToSceneId = new Map<string, number>();
+
+    const lookupApiSceneId = (src: string): number | null => {
+      const direct = apiUrlToSceneId.get(src);
+      if (direct !== undefined) return direct;
+      const baseSrc = src.split("?")[0];
+      for (const [url, sceneId] of apiUrlToSceneId.entries()) {
+        if (url.split("?")[0] === baseSrc) {
+          return sceneId;
+        }
+      }
+      return null;
+    };
+
+    page.on("response", async (response) => {
+      try {
+        const status = response.status();
+        if (status < 200 || status >= 300) return;
+
+        const ct = (response.headers()["content-type"] || "").toLowerCase();
+        const url = response.url();
+
+        if (ct.startsWith("image/")) {
+          const buf = await response.body();
+          if (buf.length >= 15_000) {
+            if (capturedImageBuffers.size >= 120) {
+              const oldestKey = capturedImageBuffers.keys().next().value;
+              if (oldestKey !== undefined) {
+                capturedImageBuffers.delete(oldestKey);
+              }
+            }
+            capturedImageBuffers.set(url, buf);
+          }
+          return;
+        }
+
+        if (
+          ct.includes("application/json") &&
+          (url.includes("googleapis.com") || url.includes("labs.google"))
+        ) {
+          const text = await response.text();
+          if (text.length > 5_000_000) return;
+
+          const rawMatches =
+            text.match(
+              /https?:(?:\\\/\\\/|\/\/)[^\s"'\\]+(?:googleusercontent\.com|storage\.googleapis\.com)[^\s"'\\]*/g,
+            ) || [];
+          if (rawMatches.length === 0 || inFlight.length === 0) return;
+
+          const postData = response.request().postData() || "";
+          const normPayload = normalizeForMatch(`${postData} ${text}`);
+          const scored = scoreNormalizedTextAgainstInFlight(normPayload, inFlight);
+          if (scored && scored.bestScore >= 4) {
+            for (const rawUrl of rawMatches) {
+              const cleanUrl = rawUrl.replace(/\\\//g, "/").replace(/\\u0026/gi, "&");
+              apiUrlToSceneId.set(cleanUrl, scored.bestItem.task.tagId);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient or closed-page response read errors
+      }
+    });
+
+    const downloadedBuffers = new Map<string, Buffer>();
+    const candidateFirstSeenAt = new Map<string, number>();
+    const downloadFailures = new Map<string, number>();
+    let lastDiagLogAt = Date.now();
 
     while (pending.length > 0 || inFlight.length > 0) {
       // 1. Enviar prompts 1 por 1 mientras inFlight < maxInFlight
       while (pending.length > 0 && inFlight.length < maxInFlight) {
         const next = pending.shift()!;
-        const scene = next.scene;
+        const task = next.task;
+        const taskLabel =
+          task.kind === "insert"
+            ? `Escena ${task.sceneId} (insert)`
+            : task.kind === "frame"
+              ? `Escena ${task.sceneId} (plano extra)`
+              : `Escena ${task.sceneId}`;
 
         try {
-          const fullPrompt = buildFullFlowPrompt(scene, options.flowVisual);
+          const fullPrompt = buildFullFlowPrompt(task, options.flowVisual);
           const needsCharacter = Boolean(
-            scene.use_character && fs.existsSync(options.characterRefPath),
+            task.use_character && fs.existsSync(options.characterRefPath),
           );
-          const promptNeedle = normalizeForMatch(scene.image_prompt).slice(0, 20);
+          const promptNeedle = normalizeForMatch(task.image_prompt).slice(0, 20);
 
           let readyToSend = false;
           for (let prepAttempt = 1; prepAttempt <= 5; prepAttempt++) {
@@ -1095,7 +1291,7 @@ export async function generateFlowBatchScenes(
             }
 
             console.log(
-              `[Flow] Escena ${scene.id}: reintentando preparar compositor (intento ${prepAttempt}/5, chip=${hasChip}/${needsCharacter}, prompt=${hasPrompt}, len=${verifiedVal.length})...`,
+              `[Flow] ${taskLabel}: reintentando preparar compositor (intento ${prepAttempt}/5, chip=${hasChip}/${needsCharacter}, prompt=${hasPrompt}, len=${verifiedVal.length})...`,
             );
             await page.waitForTimeout(450);
           }
@@ -1103,8 +1299,8 @@ export async function generateFlowBatchScenes(
           if (!readyToSend) {
             throw new Error(
               needsCharacter
-                ? `No se pudo confirmar el chip del personaje adjunto para la escena ${scene.id}.`
-                : `No se pudo preparar el prompt limpio para la escena ${scene.id}.`,
+                ? `No se pudo confirmar el chip del personaje adjunto para ${taskLabel}.`
+                : `No se pudo preparar el prompt limpio para ${taskLabel}.`,
             );
           }
 
@@ -1113,11 +1309,11 @@ export async function generateFlowBatchScenes(
           if (!clicked) {
             throw new Error("No se encontró el botón de generar en Google Flow.");
           }
-          const normPrompt = normalizeForMatch(scene.image_prompt);
+          const normPrompt = normalizeForMatch(task.image_prompt);
           const snippet = normPrompt.slice(0, 28);
           const midStart = Math.max(0, Math.floor(normPrompt.length / 2) - 12);
           const midSnippet = normPrompt.slice(midStart, midStart + 24);
-          await tagNewlyCreatedFeedCard(page, scene.id, snippet);
+          const tagged = await tagNewlyCreatedFeedCard(page, task.tagId, snippet);
 
           const keywords = Array.from(
             new Set(
@@ -1128,7 +1324,7 @@ export async function generateFlowBatchScenes(
           ).slice(0, 12);
 
           inFlight.push({
-            scene,
+            task,
             startedAt: Date.now(),
             attempts: next.attempts + 1,
             keywords,
@@ -1136,19 +1332,19 @@ export async function generateFlowBatchScenes(
             midSnippet,
           });
           console.log(
-            `[Flow] Prompt enviado: Escena ${scene.id}/${storyboard.scenes.length} (en vuelo: ${inFlight.length}/${maxInFlight})`,
+            `[Flow] Prompt enviado: ${taskLabel} (en vuelo: ${inFlight.length}/${maxInFlight}, tag=${tagged ? "ok" : "none"})`,
           );
 
           await page.waitForTimeout(950);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          console.error(`[Flow] Error enviando escena ${scene.id}: ${msg}`);
+          console.error(`[Flow] Error enviando ${taskLabel}: ${msg}`);
           processed += 1;
-          failed.push({ sceneId: scene.id, error: msg });
+          failed.push({ sceneId: task.sceneId, error: msg });
           options.onProgress?.({
             completed: processed,
             total: totalTargets,
-            lastSceneId: scene.id,
+            lastSceneId: task.sceneId,
           });
         }
       }
@@ -1158,24 +1354,50 @@ export async function generateFlowBatchScenes(
       // 2. Revisar imágenes completadas en la galería
       await page.waitForTimeout(1500);
       const candidates = await collectLargeImageSrcs(page);
+      let savedThisCycle = 0;
+      let unseenCount = 0;
 
       for (const candidate of candidates) {
         if (knownSrcs.has(candidate.src)) continue;
+        unseenCount += 1;
         if (inFlight.length === 0) break;
 
         try {
-          const buffer = await downloadCandidateBuffer(page, candidate.src);
+          let buffer = downloadedBuffers.get(candidate.src);
+          if (!buffer) {
+            buffer = await downloadCandidateBuffer(page, candidate.src, capturedImageBuffers);
+            downloadedBuffers.set(candidate.src, buffer);
+          }
+
           if (characterRefHash && sha256(buffer) === characterRefHash) {
             knownSrcs.add(candidate.src);
+            downloadedBuffers.delete(candidate.src);
             continue;
           }
 
-          const matchResult = matchCandidateToInFlight(candidate, inFlight, verticalSelected);
+          let firstSeenAt = candidateFirstSeenAt.get(candidate.src);
+          if (firstSeenAt === undefined) {
+            firstSeenAt = Date.now();
+            candidateFirstSeenAt.set(candidate.src, firstSeenAt);
+          }
+
+          const apiSceneId = lookupApiSceneId(candidate.src);
+          const matchResult = matchCandidateToInFlight(
+            candidate,
+            inFlight,
+            verticalSelected,
+            apiSceneId,
+            firstSeenAt,
+          );
           if (!matchResult) continue;
           const { item: matched, via, score } = matchResult;
 
           knownSrcs.add(candidate.src);
-          const filename = `scene_${String(matched.scene.id).padStart(3, "0")}.png`;
+          downloadedBuffers.delete(candidate.src);
+          candidateFirstSeenAt.delete(candidate.src);
+          downloadFailures.delete(candidate.src);
+
+          const filename = matched.task.filename;
           const destPath = path.join(options.scenesDir, filename);
           await fsp.writeFile(destPath, buffer);
 
@@ -1184,17 +1406,41 @@ export async function generateFlowBatchScenes(
 
           generated += 1;
           processed += 1;
+          savedThisCycle += 1;
+          const savedLabel =
+            matched.task.kind === "insert"
+              ? `Insert escena ${matched.task.sceneId}`
+              : matched.task.kind === "frame"
+                ? `Plano extra escena ${matched.task.sceneId}`
+                : `Escena ${matched.task.sceneId}`;
           console.log(
-            `[Flow] Escena ${matched.scene.id} guardada -> ${filename} (match=${via}:${score}, en vuelo: ${inFlight.length}/${maxInFlight})`,
+            `[Flow] ${savedLabel} guardada -> ${filename} (match=${via}:${score}, en vuelo: ${inFlight.length}/${maxInFlight})`,
           );
           options.onProgress?.({
             completed: processed,
             total: totalTargets,
-            lastSceneId: matched.scene.id,
+            lastSceneId: matched.task.sceneId,
           });
-        } catch {
-          knownSrcs.add(candidate.src);
+        } catch (err) {
+          const failures = (downloadFailures.get(candidate.src) ?? 0) + 1;
+          downloadFailures.set(candidate.src, failures);
+          const errMsg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[Flow] Error descargando imagen candidata (intento ${failures}/3): ${errMsg}`,
+          );
+          if (failures >= 3) {
+            knownSrcs.add(candidate.src);
+            downloadedBuffers.delete(candidate.src);
+            candidateFirstSeenAt.delete(candidate.src);
+          }
         }
+      }
+
+      if (savedThisCycle === 0 && inFlight.length > 0 && Date.now() - lastDiagLogAt >= 10_000) {
+        lastDiagLogAt = Date.now();
+        console.log(
+          `[Flow] Esperando ${inFlight.length} escena(s) en vuelo... (imgs DOM: ${candidates.length}, nuevas: ${unseenCount}, cache red: ${capturedImageBuffers.size})`,
+        );
       }
 
       // 3. Control de timeouts para escenas atascadas (>150s)
@@ -1205,18 +1451,18 @@ export async function generateFlowBatchScenes(
           inFlight.splice(i, 1);
           if (item.attempts < 2) {
             console.warn(
-              `[Flow] Tiempo agotado en escena ${item.scene.id}; reintentando en cola...`,
+              `[Flow] Tiempo agotado en escena ${item.task.sceneId} (${item.task.kind}); reintentando en cola...`,
             );
-            pending.push({ scene: item.scene, attempts: item.attempts });
+            pending.push({ task: item.task, attempts: item.attempts });
           } else {
             processed += 1;
             const msg = "Tiempo de espera agotado en Google Flow (150s).";
-            console.error(`[Flow] Escena ${item.scene.id} fallida: ${msg}`);
-            failed.push({ sceneId: item.scene.id, error: msg });
+            console.error(`[Flow] Escena ${item.task.sceneId} (${item.task.kind}) fallida: ${msg}`);
+            failed.push({ sceneId: item.task.sceneId, error: msg });
             options.onProgress?.({
               completed: processed,
               total: totalTargets,
-              lastSceneId: item.scene.id,
+              lastSceneId: item.task.sceneId,
             });
           }
         }
@@ -1231,9 +1477,9 @@ export async function generateFlowBatchScenes(
   }
 
   return {
-    total: storyboard.scenes.length,
+    total: allTasks.length,
     generated,
-    skipped: storyboard.scenes.length - targetScenes.length,
+    skipped: allTasks.length - targetTasks.length,
     failed,
   };
 }

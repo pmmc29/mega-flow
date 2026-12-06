@@ -7,6 +7,7 @@ import { renderMedia, selectComposition } from "@remotion/renderer";
 import { PATHS } from "../config/styleConfig.js";
 import type { MainCompositionProps } from "../remotion/MainComposition.js";
 import { mergeVisualConfig } from "../remotion/presets.js";
+import { ensureSfxLibrary } from "./sfxGenerator.js";
 import type {
   RemotionVisualConfig,
   Storyboard,
@@ -54,6 +55,34 @@ export async function renderFinalVideo(
     await fsp.readFile(storyboardPath, "utf-8"),
   ) as Storyboard;
 
+  const allScenePngs = (await fsp.readdir(scenesDir)).filter(
+    (f) => f.endsWith(".png") && !/_fg\.png$/i.test(f),
+  );
+  const extraFrameMatches: Array<{ sceneId: number; frameIdx: number; filename: string }> = [];
+  for (const f of allScenePngs) {
+    const m = /^scene_(\d+)_f(\d+)\.png$/i.exec(f);
+    if (m) {
+      extraFrameMatches.push({
+        sceneId: Number(m[1]),
+        frameIdx: Number(m[2]),
+        filename: f,
+      });
+    }
+  }
+  extraFrameMatches.sort((a, b) => a.frameIdx - b.frameIdx);
+  const extraFramesByScene: Record<number, string[]> = {};
+  for (const item of extraFrameMatches) {
+    if (!extraFramesByScene[item.sceneId]) {
+      extraFramesByScene[item.sceneId] = [];
+    }
+    extraFramesByScene[item.sceneId].push(`scenes/${item.filename}`);
+  }
+
+  const insertScenes = allScenePngs
+    .map((f) => /^scene_(\d+)_insert\.png$/i.exec(f))
+    .filter((m): m is RegExpExecArray => Boolean(m))
+    .map((m) => Number(m[1]));
+
   let timestamps: TranscriptionResult | null = null;
   if (fs.existsSync(timestampsPath)) {
     timestamps = JSON.parse(
@@ -86,7 +115,7 @@ export async function renderFinalVideo(
   try {
     await fsp.mkdir(stagingScenesDir, { recursive: true });
     await Promise.all(
-      sceneEntries.map((file) =>
+      allScenePngs.map((file) =>
         fsp.copyFile(path.join(scenesDir, file), path.join(stagingScenesDir, file)),
       ),
     );
@@ -99,6 +128,30 @@ export async function renderFinalVideo(
     }
     if (hasWatermark) {
       await fsp.copyFile(watermarkPath, path.join(stagingDir, "watermark.png"));
+    }
+
+    let availableSfx: string[] = [];
+    if ((visualConfig.sfx_volume ?? 0.2) > 0) {
+      try {
+        const sfxMap = await ensureSfxLibrary();
+        const sfxEntries = Object.entries(sfxMap).filter(
+          (e): e is [string, string] => Boolean(e[1]),
+        );
+        if (sfxEntries.length > 0) {
+          const stagingSfxDir = path.join(stagingDir, "sfx");
+          await fsp.mkdir(stagingSfxDir, { recursive: true });
+          await Promise.all(
+            sfxEntries.map(([key, srcPath]) =>
+              fsp.copyFile(srcPath, path.join(stagingSfxDir, `${key}.mp3`)),
+            ),
+          );
+          availableSfx = sfxEntries.map(([key]) => key);
+        }
+      } catch (err) {
+        console.warn(
+          `[VideoRenderer] Se omitió carga de SFX: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
 
     const entryPoint = path.join(PATHS.root, "src", "remotion", "index.ts");
@@ -126,6 +179,9 @@ export async function renderFinalVideo(
       hasBgMusic,
       hasWatermark,
       visualConfig,
+      extraFramesByScene,
+      insertScenes,
+      availableSfx,
     };
 
     const composition = await selectComposition({

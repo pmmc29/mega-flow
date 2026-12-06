@@ -1,9 +1,12 @@
 import type {
+  AmbientFxType,
   CaptionAnimation,
   CaptionFont,
   CaptionStyle,
   ColorGradePreset,
   HookBadgeStyle,
+  MotionFeel,
+  OverlayTheme,
   RemotionTransition,
   RemotionVisualConfig,
 } from "../types/pipeline.js";
@@ -17,6 +20,16 @@ const VALID_TRANSITIONS = new Set<RemotionTransition>([
   "blur_dissolve",
   "wipe_left",
   "glitch",
+  "whip_pan",
+  "zoom_through",
+  "push_left",
+]);
+
+const VALID_AMBIENT_FX = new Set<AmbientFxType>([
+  "none",
+  "dust_motes",
+  "light_leak",
+  "tech_grid",
 ]);
 
 const VALID_CAPTION_STYLES = new Set<CaptionStyle>([
@@ -54,6 +67,19 @@ const VALID_COLOR_GRADES = new Set<ColorGradePreset>([
   "cyber_cool",
 ]);
 
+const VALID_OVERLAY_THEMES = new Set<OverlayTheme>([
+  "editorial_ink",
+  "cinematic_clean",
+  "neon_hud",
+  "bold_pop",
+]);
+
+const VALID_MOTION_FEELS = new Set<MotionFeel>([
+  "smooth",
+  "handheld",
+  "stopmotion",
+]);
+
 export const TONE_PRESETS: Record<string, RemotionVisualConfig> = {
   "curioso y dinámico": {
     accent_color: "#FBBF24",
@@ -74,6 +100,11 @@ export const TONE_PRESETS: Record<string, RemotionVisualConfig> = {
     hook_shake: true,
     default_transition: "zoom_punch",
     camera_intensity: 1.05,
+    overlay_theme: "editorial_ink",
+    motion_feel: "smooth",
+    keyword_camera_pulse: true,
+    ambient_fx: "dust_motes",
+    sfx_volume: 0.2,
     music_volume: 0.12,
     music_ducking: 0.45,
   },
@@ -96,6 +127,11 @@ export const TONE_PRESETS: Record<string, RemotionVisualConfig> = {
     hook_shake: true,
     default_transition: "fade",
     camera_intensity: 1.15,
+    overlay_theme: "neon_hud",
+    motion_feel: "handheld",
+    keyword_camera_pulse: true,
+    ambient_fx: "light_leak",
+    sfx_volume: 0.24,
     music_volume: 0.14,
     music_ducking: 0.4,
   },
@@ -118,6 +154,11 @@ export const TONE_PRESETS: Record<string, RemotionVisualConfig> = {
     hook_shake: false,
     default_transition: "slide_up",
     camera_intensity: 0.85,
+    overlay_theme: "cinematic_clean",
+    motion_feel: "smooth",
+    keyword_camera_pulse: false,
+    ambient_fx: "none",
+    sfx_volume: 0.14,
     music_volume: 0.11,
     music_ducking: 0.45,
   },
@@ -140,6 +181,11 @@ export const TONE_PRESETS: Record<string, RemotionVisualConfig> = {
     hook_shake: true,
     default_transition: "cut",
     camera_intensity: 1.15,
+    overlay_theme: "bold_pop",
+    motion_feel: "stopmotion",
+    keyword_camera_pulse: true,
+    ambient_fx: "dust_motes",
+    sfx_volume: 0.22,
     music_volume: 0.12,
     music_ducking: 0.45,
   },
@@ -211,6 +257,31 @@ export function mergeVisualConfig(
       ? (custom.color_grade as ColorGradePreset)
       : (base.color_grade ?? "neutral");
 
+  const overlay_theme =
+    typeof custom.overlay_theme === "string" &&
+    VALID_OVERLAY_THEMES.has(custom.overlay_theme as OverlayTheme)
+      ? (custom.overlay_theme as OverlayTheme)
+      : (base.overlay_theme ?? "editorial_ink");
+
+  const motion_feel =
+    typeof custom.motion_feel === "string" &&
+    VALID_MOTION_FEELS.has(custom.motion_feel as MotionFeel)
+      ? (custom.motion_feel as MotionFeel)
+      : (base.motion_feel ?? "smooth");
+
+  const keyword_camera_pulse =
+    typeof custom.keyword_camera_pulse === "boolean"
+      ? custom.keyword_camera_pulse
+      : (base.keyword_camera_pulse ?? true);
+
+  const ambient_fx =
+    typeof custom.ambient_fx === "string" &&
+    VALID_AMBIENT_FX.has(custom.ambient_fx as AmbientFxType)
+      ? (custom.ambient_fx as AmbientFxType)
+      : (base.ambient_fx ?? "none");
+
+  const sfx_volume = clampNumber(custom.sfx_volume, base.sfx_volume ?? 0.2, 0, 0.6);
+
   const default_transition =
     typeof custom.default_transition === "string" &&
     VALID_TRANSITIONS.has(custom.default_transition as RemotionTransition)
@@ -280,6 +351,11 @@ export function mergeVisualConfig(
     ...(scene_transitions ? { scene_transitions } : {}),
     ...(impact_scenes && impact_scenes.length > 0 ? { impact_scenes } : {}),
     camera_intensity,
+    overlay_theme,
+    motion_feel,
+    keyword_camera_pulse,
+    ambient_fx,
+    sfx_volume,
     music_volume,
     music_ducking,
   };

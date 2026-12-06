@@ -75,6 +75,7 @@ function renderAssetPreview(key, meta, mediaUrl, isImage) {
 
 function renderOutputs(outputs, config = {}) {
   const scenes = outputs.scenes || [];
+  const sceneAssets = outputs.sceneAssets || scenes;
   const storyboard = outputs.storyboard;
   const timestamps = outputs.timestamps;
 
@@ -86,6 +87,7 @@ function renderOutputs(outputs, config = {}) {
   const scenesToolbar = $("#scenes-toolbar");
   const scenesProgressText = $("#scenes-progress-text");
   const existingSet = new Set(scenes);
+  const assetSet = new Set(sceneAssets);
   const styleAnchor = config?.styleAnchor || "";
   const characterPrefix = config?.characterPrefix || "";
 
@@ -101,7 +103,8 @@ function renderOutputs(outputs, config = {}) {
 
     scenesGrid.innerHTML = storyboard.scenes
       .map((meta) => {
-        const filename = `scene_${String(meta.id).padStart(3, "0")}.png`;
+        const paddedId = String(meta.id).padStart(3, "0");
+        const filename = `scene_${paddedId}.png`;
         const hasImage = existingSet.has(filename);
         const flowPromptParts = [];
         if (meta.use_character && characterPrefix) flowPromptParts.push(characterPrefix.trim());
@@ -109,6 +112,64 @@ function renderOutputs(outputs, config = {}) {
         if (styleAnchor) flowPromptParts.push(styleAnchor);
         const fullFlowPrompt = flowPromptParts.join(" ").replace(/\s+/g, " ").trim();
         const escapedPrompt = fullFlowPrompt.replace(/"/g, "&quot;");
+
+        const subAssets = [];
+        if (Array.isArray(meta.extra_frames)) {
+          meta.extra_frames.forEach((ef, efIdx) => {
+            const variant = `f${efIdx + 2}`;
+            const subFile = `scene_${paddedId}_${variant}.png`;
+            subAssets.push({
+              variant,
+              label: `Plano ${efIdx + 2}${ef.camera_motion ? ` · ${ef.camera_motion}` : ""}`,
+              filename: subFile,
+              exists: assetSet.has(subFile),
+              prompt: ef.image_prompt || "",
+            });
+          });
+        }
+        if (meta.insert?.image_prompt) {
+          const subFile = `scene_${paddedId}_insert.png`;
+          subAssets.push({
+            variant: "insert",
+            label: `Insert (${meta.insert.style || "framed_card"})`,
+            filename: subFile,
+            exists: assetSet.has(subFile),
+            prompt: meta.insert.image_prompt,
+          });
+        }
+
+        const subAssetsHtml =
+          subAssets.length > 0
+            ? `<div class="scene-subassets">
+                ${subAssets
+                  .map(
+                    (sa) => `
+                  <div class="subasset-item">
+                    ${
+                      sa.exists
+                        ? `<img class="subasset-thumb" src="/media/scenes/${sa.filename}?t=${Date.now()}" alt="${sa.label}" loading="lazy" />`
+                        : `<div class="subasset-thumb subasset-missing">Sin img</div>`
+                    }
+                    <div class="subasset-meta">
+                      <span class="subasset-title" title="${sa.prompt.replace(/"/g, "&quot;")}">${sa.label}</span>
+                      <div class="subasset-actions">
+                        <label class="btn btn-secondary btn-xs scene-upload-label">
+                          ${sa.exists ? "Reemplazar" : "Subir"}
+                          <input type="file" class="scene-file-input" data-scene-id="${meta.id}" data-variant="${sa.variant}" accept="image/png,image/jpeg,image/webp" hidden />
+                        </label>
+                        ${
+                          sa.exists
+                            ? `<button type="button" class="btn btn-ghost btn-xs btn-delete-scene" data-scene-id="${meta.id}" data-variant="${sa.variant}">Quitar</button>`
+                            : ""
+                        }
+                      </div>
+                    </div>
+                  </div>
+                `,
+                  )
+                  .join("")}
+              </div>`
+            : "";
 
         return `
           <article class="scene-card" data-scene-id="${meta.id}">
@@ -130,8 +191,11 @@ function renderOutputs(outputs, config = {}) {
                   meta.use_character ? "Personaje (adjuntar ref)" : "Conceptual"
                 }</span>
                 <span class="tag">${meta.camera_motion}</span>
+                ${meta.extra_frames_layout === "cascade" ? `<span class="tag">cascade</span>` : ""}
+                ${meta.overlays?.length ? `<span class="tag">${meta.overlays.length} overlay(s)</span>` : ""}
               </div>
               <p class="scene-prompt" title="${escapedPrompt}">${meta.image_prompt}</p>
+              ${subAssetsHtml}
               <div class="scene-actions">
                 <button type="button" class="btn btn-primary btn-xs btn-copy-flow-prompt" data-flow-prompt="${escapedPrompt}">
                   Copiar prompt
@@ -158,7 +222,15 @@ function renderOutputs(outputs, config = {}) {
                 <textarea class="scene-edit-prompt" data-scene-id="${meta.id}">${meta.image_prompt}</textarea>
                 <div class="scene-edit-row">
                   <select class="scene-edit-motion" data-scene-id="${meta.id}">
-                    ${["zoom_in", "zoom_out", "pan_left", "pan_right"]
+                    ${[
+                      "zoom_in",
+                      "zoom_out",
+                      "pan_left",
+                      "pan_right",
+                      "dolly_tilt",
+                      "handheld_drift",
+                      "crash_zoom",
+                    ]
                       .map(
                         (m) =>
                           `<option value="${m}" ${meta.camera_motion === m ? "selected" : ""}>${m}</option>`,
@@ -1150,10 +1222,11 @@ function setupMusicPrompt() {
   }
 }
 
-async function uploadSingleSceneFile(sceneId, file) {
+async function uploadSingleSceneFile(sceneId, file, variant = "") {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await fetch(`/api/scenes/${sceneId}/upload`, {
+  const qs = variant ? `?variant=${encodeURIComponent(variant)}` : "";
+  const res = await fetch(`/api/scenes/${sceneId}/upload${qs}`, {
     method: "POST",
     body: formData,
   });
@@ -1162,7 +1235,7 @@ async function uploadSingleSceneFile(sceneId, file) {
     showToast(json.error || `Error al subir escena ${sceneId}`, true);
     return;
   }
-  showToast(`Escena ${sceneId} guardada (${json.filename})`);
+  showToast(`Imagen guardada (${json.filename})`);
   await fetchStatus();
 }
 
@@ -1314,13 +1387,15 @@ function setupSceneUploaders() {
     const deleteBtn = event.target.closest(".btn-delete-scene");
     if (deleteBtn) {
       const sceneId = Number(deleteBtn.getAttribute("data-scene-id"));
+      const variant = deleteBtn.getAttribute("data-variant") || "";
       if (!sceneId) return;
-      const res = await fetch(`/api/scenes/${sceneId}`, { method: "DELETE" });
+      const qs = variant ? `?variant=${encodeURIComponent(variant)}` : "";
+      const res = await fetch(`/api/scenes/${sceneId}${qs}`, { method: "DELETE" });
       if (!res.ok) {
-        showToast("No se pudo quitar la escena", true);
+        showToast("No se pudo quitar la imagen", true);
         return;
       }
-      showToast(`Escena ${sceneId} eliminada`);
+      showToast(variant ? `Sub-imagen ${variant} eliminada` : `Escena ${sceneId} eliminada`);
       await fetchStatus();
     }
   });
@@ -1367,10 +1442,11 @@ function setupSceneUploaders() {
     const input = event.target.closest(".scene-file-input");
     if (!input) return;
     const sceneId = Number(input.getAttribute("data-scene-id"));
+    const variant = input.getAttribute("data-variant") || "";
     const file = input.files?.[0];
     input.value = "";
     if (!sceneId || !file) return;
-    await uploadSingleSceneFile(sceneId, file);
+    await uploadSingleSceneFile(sceneId, file, variant);
   });
 
   scenesGrid.addEventListener("dragover", (event) => {
